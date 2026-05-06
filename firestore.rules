@@ -1,0 +1,84 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitives ---
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function isAdmin() {
+      return isSignedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "ADMIN";
+    }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+
+    // --- Validation Helpers ---
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['name', 'email', 'role']) &&
+             data.keys().size() >= 3 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             data.email is string && data.email.size() <= 255 &&
+             data.role in ['ADMIN', 'MEMBER'];
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll(['name', 'createdBy']) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 200 &&
+             data.createdBy == request.auth.uid;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll(['title', 'projectId', 'status', 'priority']) &&
+             data.status in ['TODO', 'IN_PROGRESS', 'DONE'] &&
+             data.priority in ['LOW', 'MEDIUM', 'HIGH', 'URGENT'] &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 500;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['userId', 'message', 'type', 'isRead']) &&
+             data.userId is string && data.message is string && data.isRead is bool;
+    }
+
+    // --- Match Blocks ---
+
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create: if (isOwner(userId) || isAdmin()) && isValidUser(incoming());
+      allow update: if isOwner(userId) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /projects/{projectId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() && isValidProject(incoming());
+      allow update, delete: if isAdmin();
+
+      match /members/{memberId} {
+        allow read: if isSignedIn();
+        allow write: if isAdmin();
+      }
+    }
+
+    match /tasks/{taskId} {
+      allow read: if isSignedIn() && (isAdmin() || existing().assigneeId == request.auth.uid);
+      allow create: if isAdmin() && isValidTask(incoming());
+      allow delete: if isAdmin();
+      allow update: if (isAdmin() && isValidTask(incoming())) ||
+                    (isSignedIn() && isOwner(existing().assigneeId) &&
+                     incoming().diff(existing()).affectedKeys().hasOnly(['status']) &&
+                     incoming().status in ['TODO', 'IN_PROGRESS', 'DONE']);
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if isOwner(existing().userId);
+      allow create: if isAdmin() || isSignedIn(); // Admins create, or system can create
+      allow update: if isOwner(existing().userId) && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+      allow delete: if isOwner(existing().userId) || isAdmin();
+    }
+  }
+}
